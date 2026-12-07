@@ -1,30 +1,57 @@
+function plural(n, one, few, many) {
+	const mod10 = n % 10;
+	const mod100 = n % 100;
+
+	if (mod10 === 1 && mod100 !== 11) {
+		return one;
+	}
+
+	if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+		return few;
+	}
+
+	return many;
+}
+
+const tracks = n => `${n} ${plural(n, 'трек', 'трека', 'треков')}`;
+const trackName = ({ artist, title }) => `«${artist} — ${title}»`;
+
 const text = {
 	buttons: {
-		downloadAll: 'Скачать все',
-		select: 'Можешь выбрать из своих аудиозаписей',
-		telegram: 'Telegram ✈️',
-		telegramAuth: 'Telegram Authorization 🔓',
-		vk: 'Audio Bot 🎶'
+		connectTelegram: 'Подключить Telegram',
+		openTelegram: 'Открыть Telegram',
+		openVk: 'Открыть бота в ВК',
 	},
 	messages: {
-		error: 'Возникла ошибка, попробуй в другой раз 🥺',
-		groupJoin: name => `Привет ${name}, авторизуйся в телеграме, чтобы ты смог получать аудиозаписи`,
-		help: 'Выбери музыку и отправь мне',
-		haveAccess: 'Ты уже добавлен',
-		notAccess: 'Нет доступа',
-		sendTracks: 'Отправляй сюда треки',
-		sendTrackError: ({ artist, title }) => `Ошибка при отправке трека ${artist} - ${title}. Возможно файл слишком большой. Попробуй в следующий раз`,
-		telegramJoin: 'Ты добавлен, теперь можешь получать музыку',
-		telegramNotAuth: ({ vkId, hash }) => `Ты не авторизовался в телеграме. Перейди к боту tg://resolve?domain=ilushaR_bot&start=${vkId}-${hash}`,
-		vkNotAuth: 'Ты не вступил в группу. Вступи в группу и тогда сможешь получать треки',
-		vkReceive: name => `${name}, забирай музыку 🎧`,
+		welcome: name => `Привет, ${name}! Я пересылаю музыку из ВК в Telegram.\n\nСначала подключи Telegram: нажми кнопку ниже, а в Telegram — «Запустить».`,
+		welcomeBack: name => `С возвращением, ${name}! Присылай треки — отправлю их в Telegram.`,
+		linkTelegram: 'Чтобы получать треки, подключи Telegram: нажми кнопку ниже, а в Telegram — «Запустить». Потом пришли трек ещё раз.',
+		notMember: 'Чтобы пользоваться ботом, вступи в группу и пришли трек ещё раз.',
+		help: 'Пришли мне аудиозапись, перешли сообщение с треками или ссылку на плейлист — отправлю всё в Telegram.',
+		accepted: n => `Принял ${tracks(n)}, отправляю в Telegram ⏳`,
+		playlistAccepted: (title, n) => `Плейлист «${title}»: ${tracks(n)}, отправляю в Telegram ⏳`,
+		done: (name, sent, total) => (sent === total
+			? `${name}, готово: ${tracks(sent)} в Telegram 🎧`
+			: `${name}, отправил ${sent} из ${total}.`),
+		failedList: failed => `Не получилось:\n${failed.map(f => `• ${trackName(f)} — ${f.reason}`).join('\n')}`,
+		emptyPlaylist: 'В этом плейлисте нет доступных треков.',
+		serviceDown: 'Сейчас не получается забрать музыку из ВК. Уже чиним — попробуй чуть позже.',
+		error: 'Что-то пошло не так. Попробуй ещё раз чуть позже.',
+		tgStart: 'Я пересылаю музыку из ВК в Telegram.\n\nОткрой бота в ВК и пришли ему трек — он пришлёт кнопку для подключения.',
+		tgLinked: 'Telegram подключён ✅\n\nТеперь присылай треки боту в ВК — они будут приходить сюда.',
+		tgBadLink: 'Ссылка для подключения не подошла. Открой бота в ВК и нажми «Подключить Telegram» ещё раз.',
+		tgHelp: 'Треки сюда присылает бот из ВК: открой его и отправь аудиозапись, сообщение с треками или ссылку на плейлист.',
+		trackFailed: (track, reason) => `Не получилось отправить ${trackName(track)}: ${reason}.`,
+	},
+	reasons: {
+		unavailable: 'трек недоступен в ВК',
+		tooLarge: 'файл больше 50 МБ, Telegram такие не принимает',
+		failed: 'ошибка при загрузке',
 	},
 	links: {
 		playlistPhoto: 'https://ekladata.com/6-bNerboUhGPRXm5HP5WbbigaP8@1184x1184.jpg',
-		telegramWeb: 'https://t.me/ilushaR_bot',
-		telegramApp: 'tg://resolve?domain=ilushaR_bot',
-		vk: 'https://vk.com/vk_audio_bot',
-		vkMessage: 'https://vk.com/im?sel=-184374271'
+		telegram: 'https://t.me/ilushaR_bot',
+		vkMessage: 'https://vk.com/im?sel=-184374271',
 	},
 };
 

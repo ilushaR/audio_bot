@@ -10,10 +10,21 @@ import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { spawn } from 'child_process';
+import Track from '../database/models/track';
 import text from '../text';
 import { notifyAdmin } from '../alert';
 
 const TMP_DIR = path.join(os.tmpdir(), 'audio_bot');
+const PREFETCH = 3;
+const TELEGRAM_MAX_SIZE = 50 * 1024 * 1024;
+const UPLOAD_STATUS_INTERVAL = 4500;
+
+export class VkApiError extends Error {
+	constructor(method, error) {
+		super(`VK ${method}: ${error.error_code} ${error.error_msg}`);
+		this.code = error.error_code;
+	}
+}
 
 export async function cleanTmpDir() {
 	await promises.rm(TMP_DIR, { recursive: true, force: true });
@@ -35,13 +46,13 @@ async function vkAudioRequest(method, params) {
 	const body = await res.json();
 
 	if (body.error) {
-		const message = `VK ${method}: ${body.error.error_code} ${body.error.error_msg}`;
+		const error = new VkApiError(method, body.error);
 
-		if (body.error.error_code === 5) {
-			notifyAdmin('vk_auth', `AUDIO_TOKEN не работает, нужен новый. ${message}`);
+		if (error.code === 5) {
+			notifyAdmin('vk_auth', `AUDIO_TOKEN не работает, нужен новый. ${error.message}`);
 		}
 
-		throw new Error(message);
+		throw error;
 	}
 
 	return body.response;
@@ -53,23 +64,22 @@ function getThumb(album) {
 	return thumb ? thumb.photo_300 || thumb.photo_270 : undefined;
 }
 
+function toTrack(audio) {
+	return {
+		key: audio.release_audio_id || `${audio.owner_id}_${audio.id}`,
+		url: audio.url || undefined,
+		artist: audio.artist,
+		title: audio.title,
+		duration: audio.duration,
+		thumb: getThumb(audio.album),
+	};
+}
+
 export async function getTracks(params) {
-	function convertFormat(url) {
-		if (/\.m3u8\?/.test(url)) {
-			url = url.replace('/index.m3u8', '.mp3').split('/');
-			const deleteIndex = -1 !== url.indexOf('audios') ? 1 : 0;
-			url.splice(url.length - (2 + deleteIndex), 1);
-			url = url.join('/');
-		}
-
-		return url;
-	}
-
 	const response = await vkAudioRequest('audio.get', params);
-	console.log('audio.get', response);
+	console.log('audio.get', response.count, 'items');
 
-
-	return response.items.filter(({ url }) => url).map(({ artist, title, url, album, id, duration }) => ({ artist, title, url: convertFormat(url), album, id, duration, thumb: getThumb(album) }));
+	return response.items.map(toTrack);
 }
 
 export function searchForTracks(obj, tracks) {
@@ -92,67 +102,58 @@ export function searchForTracks(obj, tracks) {
 	}
 }
 
+function parsePlaylistLink(link) {
+	const match = decodeURIComponent(link).match(/(?:audio_playlist|\/music\/(?:playlist|album)\/)(-?\d+)_(\d+)(?:[_/]([0-9a-z]+))?/i);
+
+	if (!match) {
+		throw new Error(`Unsupported playlist link ${link}`);
+	}
+
+	return {
+		ownerId: match[1],
+		playlistId: match[2],
+		accessKey: new URL(link).searchParams.get('access_hash') || match[3],
+	};
+}
+
 export async function getPlaylistInfo(link) {
-	const queryParams = new URL(link).searchParams;
-	const playlist = queryParams.get('act');
-	const accessKey = queryParams.get('access_hash');
-	const [ownerId, playlistId] = playlist.replace('audio_playlist', '').split('_');
+	const { ownerId, playlistId, accessKey } = parsePlaylistLink(link);
 	const response = await vkAudioRequest('audio.getPlaylistById', { owner_id: ownerId, playlist_id: playlistId, access_key: accessKey });
 
-	console.log('audio.getPlaylistById', response);
-	const name = response.title;
+	console.log('audio.getPlaylistById', response.title);
 	const photoUrl = response.photo ? response.photo.photo_1200 : text.links.playlistPhoto;
-
-	if (!accessKey) {
-		return { ownerId, playlistId, title: name, photoUrl };
-	}
-
-	const mainArtists = response.main_artists.map(artist => artist.name).join(', ');
-	const featuredArtists = response.featured_artists ? response.featured_artists.map(artist => artist.name).join(', ') : '';
+	const mainArtists = (response.main_artists || []).map(artist => artist.name).join(', ');
+	const featuredArtists = (response.featured_artists || []).map(artist => artist.name).join(', ');
 	const artist = featuredArtists ? `${mainArtists} feat. ${featuredArtists}` : mainArtists;
 
-	return { ownerId, playlistId, accessKey, title: `${artist} - ${name}`, photoUrl };
+	return { ownerId, playlistId, accessKey, title: artist ? `${artist} — ${response.title}` : response.title, photoUrl };
 }
 
-export async function getAudiosInfo(tracks) {
-	const audios = tracks.map(({ audio }) => audio.release_audio_id || `${audio.owner_id}_${audio.id}`);
-
-	console.log('tracks', tracks);
-	console.log('audios', audios);
-	// console.log('tracks.map', tracks.map(({ audio }) => ({
-	// 	url: audio.url,
-	// 	artist: audio.artist,
-	// 	title: audio.title,
-	// })))
-	//
-	// return tracks.map(({ audio }) => ({
-	// 	url: audio.url,
-	// 	artist: audio.artist,
-	// 	title: audio.title,
-	// }));
-
-	const response = await vkAudioRequest('audio.getById', { audios: audios.join(',') });
-
-	console.log('audio.getById', response);
-
-	if (audios.length !== response.length) {
-		console.error('Audios length mismatch', audios, response);
-		throw new Error('Audios length mismatch');
-	}
-
-	return response.map(a => ({
-		url: a.url,
-		artist: a.artist,
-		title: a.title,
-		duration: a.duration,
-		thumb: getThumb(a.album),
+export async function getAudiosInfo(attachments) {
+	const requested = attachments.map(({ audio }) => ({
+		id: audio.release_audio_id || `${audio.owner_id}_${audio.id}`,
+		artist: audio.artist,
+		title: audio.title,
 	}));
-}
 
-export async function sendTracks(tracks, telegramId) {
-	for (const track of tracks) {
-		await sendTrack(track, telegramId);
+	const response = await vkAudioRequest('audio.getById', { audios: requested.map(({ id }) => id).join(',') });
+	console.log('audio.getById', requested.length, 'requested,', response.length, 'returned');
+
+	const byId = new Map();
+
+	for (const audio of response) {
+		byId.set(`${audio.owner_id}_${audio.id}`, audio);
+
+		if (audio.release_audio_id) {
+			byId.set(audio.release_audio_id, audio);
+		}
 	}
+
+	return requested.map(({ id, artist, title }) => {
+		const audio = byId.get(id);
+
+		return audio ? toTrack(audio) : { artist, title };
+	});
 }
 
 function getMp3FromM3u8(url) {
@@ -237,6 +238,65 @@ async function downloadThumb(url, filepath) {
 	}
 }
 
+function removeFiles(base) {
+	if (!base) {
+		return Promise.resolve();
+	}
+
+	return Promise.all(['.mp3', '.m4a', '.jpg'].map(ext => promises.rm(`${base}${ext}`, { force: true })));
+}
+
+async function getCachedFileId(key) {
+	if (!key) {
+		return undefined;
+	}
+
+	try {
+		const cached = await Track.findOne({ key }).lean();
+
+		return cached ? cached.fileId : undefined;
+	} catch (e) {
+		console.error('Track cache read failed:', e.message);
+
+		return undefined;
+	}
+}
+
+async function prepareTrack(track, { useCache = true } = {}) {
+	if (!track.url) {
+		return { reason: text.reasons.unavailable };
+	}
+
+	const fileId = useCache ? await getCachedFileId(track.key) : undefined;
+
+	if (fileId) {
+		return { fileId };
+	}
+
+	const base = path.join(TMP_DIR, `${randomUUID()}-${Date.now()}`);
+
+	try {
+		const filepath = await downloadAudio(track.url, base);
+		const { size } = await promises.stat(filepath);
+
+		if (size > TELEGRAM_MAX_SIZE) {
+			await removeFiles(base);
+
+			return { reason: text.reasons.tooLarge };
+		}
+
+		const thumbPath = track.thumb ? await downloadThumb(track.thumb, `${base}.jpg`) : undefined;
+
+		return { base, filepath, thumbPath };
+	} catch (e) {
+		console.error(e);
+		await removeFiles(base);
+		notifyAdmin('send_track', `не скачался трек ${track.artist} - ${track.title}: ${e.message}`.slice(0, 1000));
+
+		return { reason: text.reasons.failed };
+	}
+}
+
 function sendAudioFile(telegramId, filepath, { artist, title, duration, thumbPath }) {
 	const extension = path.extname(filepath);
 	const [formData] = telegramBot._formatSendData('audio', filepath, {
@@ -260,36 +320,123 @@ function sendAudioFile(telegramId, filepath, { artist, title, duration, thumbPat
 	return telegramBot._request('sendAudio', { qs, formData });
 }
 
-function isBlockedByUser(e) {
-	return e.code === 'ETELEGRAM' && e.response && e.response.body && e.response.body.error_code === 403;
+function telegramErrorCode(e) {
+	return e.code === 'ETELEGRAM' && e.response && e.response.body ? e.response.body.error_code : undefined;
 }
 
-async function sendTrack(track, telegramId) {
-	const { url, artist, title, duration, thumb } = track;
-	console.log('Track:', track);
+function rememberFileId(key, message) {
+	if (!key || !message || !message.audio) {
+		return;
+	}
 
-	const base = path.join(TMP_DIR, `${randomUUID()}-${Date.now()}`);
+	Track.updateOne({ key }, { $set: { fileId: message.audio.file_id } }, { upsert: true })
+		.catch(e => console.error('Track cache write failed:', e.message));
+}
+
+function tellAboutFailure(telegramId, track, reason) {
+	return telegramBot
+		.sendMessage(telegramId, text.messages.trackFailed(track, reason))
+		.catch(err => console.error('Error message failed:', err.message));
+}
+
+async function deliverTrack(track, prepared, telegramId) {
+	const { artist, title, duration } = track;
+
+	if (prepared.reason) {
+		await tellAboutFailure(telegramId, track, prepared.reason);
+
+		return prepared.reason;
+	}
 
 	try {
-		const filepath = await downloadAudio(url, base);
-		const thumbPath = thumb ? await downloadThumb(thumb, `${base}.jpg`) : undefined;
+		if (prepared.fileId) {
+			try {
+				await telegramBot.sendAudio(telegramId, prepared.fileId, { performer: artist, title, duration });
 
-		await sendAudioFile(telegramId, filepath, { artist, title, duration, thumbPath });
+				return null;
+			} catch (e) {
+				if (telegramErrorCode(e) === 403) {
+					throw e;
+				}
+
+				console.warn('Cached file_id failed, downloading again:', e.message);
+
+				return deliverTrack(track, await prepareTrack(track, { useCache: false }), telegramId);
+			}
+		}
+
+		const message = await sendAudioFile(telegramId, prepared.filepath, { artist, title, duration, thumbPath: prepared.thumbPath });
+		rememberFileId(track.key, message);
+
+		return null;
 	} catch (e) {
 		console.error(e);
+		const code = telegramErrorCode(e);
 
-		if (!isBlockedByUser(e)) {
+		if (code === 403) {
+			return text.reasons.failed;
+		}
+
+		const reason = code === 413 ? text.reasons.tooLarge : text.reasons.failed;
+
+		if (reason === text.reasons.failed) {
 			notifyAdmin('send_track', `не отправился трек ${artist} - ${title}: ${e.message}`.slice(0, 1000));
 		}
 
-		await telegramBot
-			.sendMessage(telegramId, text.messages.sendTrackError({ artist, title }))
-			.catch(err => console.error('Error message failed:', err.message));
+		await tellAboutFailure(telegramId, track, reason);
+
+		return reason;
+	} finally {
+		await removeFiles(prepared.base);
+	}
+}
+
+function keepUploadStatus(telegramId) {
+	const show = () => telegramBot.sendChatAction(telegramId, 'upload_document').catch(() => {});
+	show();
+	const timer = setInterval(show, UPLOAD_STATUS_INTERVAL);
+
+	return () => clearInterval(timer);
+}
+
+export async function sendTracks(tracks, telegramId) {
+	const prepared = [];
+	const start = (i) => {
+		if (i < tracks.length && !prepared[i]) {
+			prepared[i] = prepareTrack(tracks[i]).catch(e => {
+				console.error(e);
+
+				return { reason: text.reasons.failed };
+			});
+		}
+	};
+	const failed = [];
+	const stopStatus = keepUploadStatus(telegramId);
+
+	try {
+		for (let i = 0; i < PREFETCH; i++) {
+			start(i);
+		}
+
+		for (let i = 0; i < tracks.length; i++) {
+			const ready = await prepared[i];
+			start(i + PREFETCH);
+
+			const reason = await deliverTrack(tracks[i], ready, telegramId);
+
+			if (reason) {
+				failed.push({ artist: tracks[i].artist, title: tracks[i].title, reason });
+			}
+		}
+	} finally {
+		stopStatus();
 	}
 
-	await Promise.all(['.mp3', '.m4a', '.jpg'].map(ext => promises.rm(`${base}${ext}`, { force: true })));
+	return { sent: tracks.length - failed.length, total: tracks.length, failed };
 }
 
 export function sendPlaylistInfo(playlist, telegramId) {
-	return telegramBot.sendPhoto(telegramId, playlist.photoUrl, { caption: playlist.title });
+	return telegramBot
+		.sendPhoto(telegramId, playlist.photoUrl, { caption: playlist.title })
+		.catch(e => console.error('Playlist cover failed:', e.message));
 }

@@ -1,11 +1,8 @@
 import VkBot from 'node-vk-bot-api';
 import api from 'node-vk-bot-api/lib/api';
 import User from '../database/models/user';
-import md5 from 'md5';
-import telegramBot from './telegram';
-import { getTracks, getPlaylistInfo, searchForTracks, sendTracks, sendPlaylistInfo, getAudiosInfo } from '../track';
+import { getTracks, getPlaylistInfo, searchForTracks, sendTracks, sendPlaylistInfo, getAudiosInfo, VkApiError } from '../track';
 import response from '../response/vk';
-import text from '../text';
 import { notifyAdmin } from '../alert';
 
 
@@ -14,69 +11,110 @@ const vkBot = new VkBot({
 	confirmation: process.env.VK_CONFIRMATION,
 });
 
-vkBot.event('message_new', async ctx => {
-	const vkId = ctx.message.from_id;
-	const user = await User.findOne({ vkId });
-	const permission = user ? user.permission : false;
+async function getVkName(vkId) {
+	const { first_name: name, last_name: surname } = (await api('users.get', {
+		user_ids: vkId,
+		access_token: process.env.VK_TOKEN,
+	})).response[0];
 
-	if (!permission) {
-		return response.vkNotAuth(ctx);
+	return { name, surname };
+}
+
+async function isGroupMember(groupId, vkId) {
+	const { response: member } = await api('groups.isMember', {
+		group_id: groupId,
+		user_id: vkId,
+		access_token: process.env.VK_TOKEN,
+	});
+
+	return member === 1;
+}
+
+async function upsertMember(vkId) {
+	const existing = await User.findOne({ vkId });
+	const names = existing && existing.name ? {} : await getVkName(vkId);
+
+	return User.findOneAndUpdate(
+		{ vkId },
+		{ $set: { permission: true, ...names }, $setOnInsert: { telegramId: null } },
+		{ upsert: true, new: true },
+	);
+}
+
+async function getMember(ctx, vkId) {
+	const user = await User.findOne({ vkId });
+
+	if (user && user.permission) {
+		return user;
 	}
 
-	const { telegramId } = user;
+	if (!(await isGroupMember(ctx.groupId, vkId))) {
+		return null;
+	}
+
+	return upsertMember(vkId);
+}
+
+function getPlaylistLink(message) {
+	const link = (message.attachments || []).find(attachment => attachment.type === 'link');
+
+	return link && /audio_playlist|\/music\/(playlist|album)\//.test(link.link.url) ? link.link.url : null;
+}
+
+vkBot.event('message_new', async ctx => {
+	const vkId = ctx.message.from_id;
+	let user;
 
 	try {
-		if (!telegramId) {
-			const hash = md5(vkId + process.env.SALT).substr(0, 10);
+		user = await getMember(ctx, vkId);
 
-			return response.telegramAuth(ctx, vkId, hash);
+		if (!user) {
+			return response.notMember(ctx);
 		}
 
-		// if (ctx.message.text === text.buttons.downloadAll) {
-		// 	const tracks = await getTracks({ owner_id: vkId });
+		if (!user.telegramId) {
+			return response.linkTelegram(ctx, vkId);
+		}
 
-		// 	sendTracks(tracks, telegramId);
+		const { telegramId } = user;
+		const playlistLink = getPlaylistLink(ctx.message);
 
-		// 	return response.receiveTrack(ctx, user.name);
-		// }
+		if (playlistLink) {
+			const { ownerId, playlistId, accessKey, title, photoUrl } = await getPlaylistInfo(playlistLink);
+			const tracks = await getTracks({ owner_id: ownerId, playlist_id: playlistId, access_key: accessKey });
 
-		// if (ctx.message.text === text.buttons.select) {
-		// 	const tracks = await getTracks({ owner_id: vkId });
+			if (!tracks.length) {
+				return response.emptyPlaylist(ctx);
+			}
 
-		// 	return response.selectTracks(ctx, { name: user.name, telegramId, tracks });
-		// }
+			response.playlistAccepted(ctx, title, tracks.length);
+			await sendPlaylistInfo({ title, photoUrl }, telegramId);
 
-		const tracks = ctx.message.attachments.filter(
-			(attachment) => attachment.type === 'audio'
-		);
+			return response.done(ctx, user.name, await sendTracks(tracks, telegramId));
+		}
 
-		searchForTracks(ctx.message, tracks);
+		const attachments = (ctx.message.attachments || []).filter(attachment => attachment.type === 'audio');
+		searchForTracks(ctx.message, attachments);
 
-		if (!ctx.message.attachments[0] && tracks.length === 0) {
+		if (!attachments.length) {
 			return response.help(ctx);
 		}
 
-		if (ctx.message.attachments[0] && ctx.message.attachments[0].type === 'link') {
-			const { ownerId, playlistId, accessKey, title, photoUrl } = await getPlaylistInfo(ctx.message.attachments[0].link.url);
+		response.accepted(ctx, attachments.length);
 
-			await sendPlaylistInfo({ title, photoUrl }, telegramId);
+		const audios = await getAudiosInfo(attachments);
 
-			const tracks = await getTracks({ owner_id: ownerId, playlist_id: playlistId, access_key: accessKey });
+		return response.done(ctx, user.name, await sendTracks(audios, telegramId));
+	} catch (e) {
+		console.log(e);
 
-			await sendTracks(tracks, telegramId);
-
-			return response.receiveTrack(ctx, user.name);
+		if (e instanceof VkApiError && e.code === 5) {
+			return response.serviceDown(ctx);
 		}
 
-		const audios = await getAudiosInfo(tracks);
-
-		await sendTracks(audios, telegramId);
-
-		response.receiveTrack(ctx, user.name);
-	} catch(e) {
-		console.log(e);
 		notifyAdmin('vk_message', `ошибка при обработке сообщения: ${e.message}`.slice(0, 1000));
-		response.errorHandler(ctx, user.name);
+
+		return response.error(ctx);
 	}
 });
 
@@ -87,35 +125,23 @@ vkBot.event('message_event', async ctx => {
 
 	const tracks = await getTracks({ owner_id: vkId });
 
-	sendTracks(tracks, telegramId);
-
-	response.receiveTrack(ctx, name);
+	response.done(ctx, name, await sendTracks(tracks, telegramId));
 });
 
 vkBot.event('group_join', async (ctx) => {
 	const vkId = ctx.message.user_id;
-	const user = await User.findOne({ vkId });
 
-	if (!user) {
-		const { first_name: name, last_name: surname } = (await api('users.get', {
-			user_ids: vkId,
-			access_token: process.env.VK_TOKEN,
-		})).response[0];
+	try {
+		const user = await upsertMember(vkId);
 
-		const newUser = new User({
-			vkId,
-			telegramId: null,
-			name,
-			surname,
-			permission: true,
-		});
-		const hash = md5(vkId + process.env.SALT).substr(0, 10);
+		if (user.telegramId) {
+			return response.welcomeBack(ctx, user.name);
+		}
 
-		response.groupJoin(ctx, vkId, hash);
-
-		await newUser.save();
+		return response.welcome(ctx, vkId, user.name);
+	} catch (e) {
+		console.log(e);
 	}
-	await User.updateOne({ vkId }, { $set: { permission: true } });
 });
 
 vkBot.event('group_leave', async (ctx) => {

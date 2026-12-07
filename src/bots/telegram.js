@@ -1,6 +1,6 @@
 import TelegramBot from 'node-telegram-bot-api';
 import User from '../database/models/user';
-import md5 from 'md5';
+import { linkHash } from '../response/vk';
 import text from '../text';
 
 const telegramBot = new TelegramBot(process.env.TELEGRAM_TOKEN, {
@@ -8,41 +8,51 @@ const telegramBot = new TelegramBot(process.env.TELEGRAM_TOKEN, {
 	request: process.env.PROXY_URL ? { proxy: process.env.PROXY_URL } : undefined,
 });
 
-telegramBot.onText(/\/start/, async (msg) => {
+const vkKeyboard = {
+	reply_markup: JSON.stringify({
+		inline_keyboard: [
+			[{ text: text.buttons.openVk, url: text.links.vkMessage }],
+		],
+	}),
+};
+
+function send(chatId, message) {
+	return telegramBot
+		.sendMessage(chatId, message, vkKeyboard)
+		.catch(e => console.error('Telegram reply failed:', e.message));
+}
+
+telegramBot.onText(/^\/start(?:\s+(\S+))?$/, async (msg, match) => {
 	const telegramId = msg.chat.id;
-	const message = msg.text.slice(7).split('-');
-	const [vkId, hash] = message;
-	const user = await User.find({ telegramId });
+	const code = match[1];
 
-	if (user[0]) {
-		return telegramBot.sendMessage(telegramId, text.messages.haveAccess);
+	if (!code) {
+		return send(telegramId, text.messages.tgStart);
 	}
 
-	if (md5(vkId + process.env.SALT).substr(0, 10) !== hash) {
-		return telegramBot.sendMessage(telegramId, text.messages.notAccess);
+	const [vkId, hash] = code.split('-');
+
+	if (!/^\d+$/.test(vkId) || linkHash(vkId) !== hash) {
+		return send(telegramId, text.messages.tgBadLink);
 	}
 
-	await User.updateOne({ vkId }, { $set: { telegramId } });
-	telegramBot.sendMessage(
-		telegramId,
-		text.messages.telegramJoin
-	);
+	try {
+		await User.updateOne({ vkId: Number(vkId) }, { $set: { telegramId } }, { upsert: true });
+	} catch (e) {
+		console.error(e);
+
+		return send(telegramId, text.messages.error);
+	}
+
+	return send(telegramId, text.messages.tgLinked);
 });
 
-telegramBot.onText(/\/vk/, async msg => {
-	const telegramId = msg.chat.id;
+telegramBot.on('message', (msg) => {
+	if (msg.chat.type !== 'private' || (msg.text && msg.text.startsWith('/start'))) {
+		return;
+	}
 
-	telegramBot.sendMessage(
-		telegramId,
-		text.messages.sendTracks,
-		{
-			reply_markup: JSON.stringify({
-				inline_keyboard: [
-					[{ text: text.buttons.vk, url: text.links.vkMessage }],
-				]
-			}),
-		}
-	);
+	send(msg.chat.id, text.messages.tgHelp);
 });
 
 export default telegramBot;
