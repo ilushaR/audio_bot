@@ -22,6 +22,18 @@ function send(chatId, message) {
 		.catch(e => console.error('Telegram reply failed:', e.message));
 }
 
+async function setupProfile() {
+	try {
+		await telegramBot.setMyCommands(text.profile.commands);
+		await telegramBot.setMyDescription({ description: text.profile.description });
+		await telegramBot.setMyShortDescription({ short_description: text.profile.shortDescription });
+	} catch (e) {
+		console.error('Telegram profile setup failed:', e.message);
+	}
+}
+
+setupProfile();
+
 telegramBot.onText(/^\/start(?:\s+(\S+))?$/, async (msg, match) => {
 	const telegramId = msg.chat.id;
 	const code = match[1];
@@ -36,19 +48,28 @@ telegramBot.onText(/^\/start(?:\s+(\S+))?$/, async (msg, match) => {
 		return send(telegramId, text.messages.tgBadLink);
 	}
 
+	let user;
+
 	try {
-		await User.updateOne({ vkId: Number(vkId) }, { $set: { telegramId } }, { upsert: true });
+		user = await User.findOneAndUpdate(
+			{ vkId: Number(vkId) },
+			{ $set: { telegramId, linkedAt: new Date() } },
+			{ upsert: true, new: true },
+		);
 	} catch (e) {
 		console.error(e);
 
 		return send(telegramId, text.messages.error);
 	}
 
-	return send(telegramId, text.messages.tgLinked);
+	await send(telegramId, user.pending ? text.messages.tgLinkedPending : text.messages.tgLinked);
+	telegramBot.emit('vk_linked', { vkId: Number(vkId) });
 });
 
+telegramBot.onText(/^\/help/, msg => send(msg.chat.id, text.messages.tgHelp));
+
 telegramBot.on('message', (msg) => {
-	if (msg.chat.type !== 'private' || (msg.text && msg.text.startsWith('/start'))) {
+	if (msg.chat.type !== 'private' || (msg.text && /^\/(start|help)/.test(msg.text))) {
 		return;
 	}
 

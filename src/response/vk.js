@@ -1,4 +1,5 @@
 import md5 from 'md5';
+import api from 'node-vk-bot-api/lib/api';
 import text from '../text';
 import { keyboard, button } from 'node-vk-bot-api/lib/markup';
 
@@ -17,30 +18,42 @@ function linkButton(label, link) {
 	});
 }
 
-function connectKeyboard(vkId) {
-	return keyboard([
-		[linkButton(text.buttons.connectTelegram, `${text.links.telegram}?start=${vkId}-${linkHash(vkId)}`)],
-	]).inline();
+function singleButton(label, link) {
+	return keyboard([[linkButton(label, link)]]).inline();
 }
 
-function telegramKeyboard() {
-	return keyboard([
-		[linkButton(text.buttons.openTelegram, text.links.telegram)],
-	]).inline();
-}
+const connectKeyboard = vkId => singleButton(text.buttons.connectTelegram, `${text.links.telegram}?start=${vkId}-${linkHash(vkId)}`);
+const telegramKeyboard = () => singleButton(text.buttons.openTelegram, text.links.telegram);
+const groupKeyboard = () => singleButton(text.buttons.joinGroup, text.links.vkGroup);
 
 function reply(ctx, message, markup) {
 	return ctx.reply(message, null, markup).catch(e => console.error('VK reply failed:', e.message));
 }
 
+const intro = afterLink => (afterLink ? text.messages.linkedPrefix : '');
+
 const response = {
-	notMember: ctx => reply(ctx, text.messages.notMember),
-	linkTelegram: (ctx, vkId) => reply(ctx, text.messages.linkTelegram, connectKeyboard(vkId)),
+	notMember: ctx => reply(ctx, text.messages.notMember, groupKeyboard()),
+	linkTelegram: (ctx, vkId, pending) => reply(ctx, pending ? text.messages.linkTelegramPending : text.messages.linkTelegram, connectKeyboard(vkId)),
 	welcome: (ctx, vkId, name) => reply(ctx, text.messages.welcome(name), connectKeyboard(vkId)),
 	welcomeBack: (ctx, name) => reply(ctx, text.messages.welcomeBack(name), telegramKeyboard()),
+	linked: ctx => reply(ctx, text.messages.linked, telegramKeyboard()),
 	help: ctx => reply(ctx, text.messages.help),
-	accepted: (ctx, count) => reply(ctx, text.messages.accepted(count)),
-	playlistAccepted: (ctx, title, count) => reply(ctx, text.messages.playlistAccepted(title, count)),
+	accepted: (ctx, count, afterLink) => reply(ctx, intro(afterLink) + text.messages.accepted(count)),
+	playlistAccepted: (ctx, title, count, total, afterLink) => reply(ctx, intro(afterLink) + text.messages.playlistAccepted(title, count, total)),
+	progress: (peerId, messageId, title, sent, total) => {
+		if (!messageId) {
+			return Promise.resolve();
+		}
+
+		return api('messages.edit', {
+			peer_id: peerId,
+			message_id: messageId,
+			message: text.messages.progress(title, sent, total),
+			access_token: process.env.VK_TOKEN,
+			v: '5.131',
+		}).catch(e => console.error('VK progress edit failed:', e.message));
+	},
 	emptyPlaylist: ctx => reply(ctx, text.messages.emptyPlaylist),
 	done: (ctx, name, { sent, total, failed }) => {
 		const parts = [text.messages.done(name, sent, total)];

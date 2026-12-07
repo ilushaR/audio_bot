@@ -42,7 +42,7 @@ router.get('/getTracks', async (req, res) => {
 	}
     
 	try {
-		response.tracks = await getTracks({ owner_id: vkId });
+		response.tracks = (await getTracks({ owner_id: vkId })).tracks;
     
 		return res.json(response);
 	} catch(e) {

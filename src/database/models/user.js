@@ -6,6 +6,13 @@ const userSchema = mongoose.Schema({
 	name: String,
 	surname: String,
 	permission: Boolean,
+	joinedAt: Date,
+	linkedAt: Date,
+	firstTrackAt: Date,
+	lastTrackAt: Date,
+	tracksSent: Number,
+	tracksFailed: Number,
+	pending: mongoose.Schema.Types.Mixed,
 });
 
 const User = mongoose.model('User', userSchema);

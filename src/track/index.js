@@ -15,7 +15,9 @@ import text from '../text';
 import { notifyAdmin } from '../alert';
 
 const TMP_DIR = path.join(os.tmpdir(), 'audio_bot');
-const PREFETCH = 3;
+const GROUP_SIZE = 10;
+const PLAYLIST_LIMIT = 500;
+const RELEASE_DURATION_TOLERANCE = 3;
 const TELEGRAM_MAX_SIZE = 50 * 1024 * 1024;
 const UPLOAD_STATUS_INTERVAL = 4500;
 
@@ -66,7 +68,7 @@ function getThumb(album) {
 
 function toTrack(audio) {
 	return {
-		key: audio.release_audio_id || `${audio.owner_id}_${audio.id}`,
+		key: `${audio.owner_id}_${audio.id}`,
 		url: audio.url || undefined,
 		artist: audio.artist,
 		title: audio.title,
@@ -76,10 +78,23 @@ function toTrack(audio) {
 }
 
 export async function getTracks(params) {
-	const response = await vkAudioRequest('audio.get', params);
-	console.log('audio.get', response.count, 'items');
+	const items = [];
+	let total = 0;
 
-	return response.items.map(toTrack);
+	do {
+		const response = await vkAudioRequest('audio.get', { ...params, count: 200, offset: items.length });
+		total = response.count;
+
+		if (!response.items.length) {
+			break;
+		}
+
+		items.push(...response.items);
+	} while (items.length < Math.min(total, PLAYLIST_LIMIT));
+
+	console.log('audio.get', items.length, 'of', total);
+
+	return { tracks: items.slice(0, PLAYLIST_LIMIT).map(toTrack), total };
 }
 
 export function searchForTracks(obj, tracks) {
@@ -129,17 +144,14 @@ export async function getPlaylistInfo(link) {
 	return { ownerId, playlistId, accessKey, title: artist ? `${artist} — ${response.title}` : response.title, photoUrl };
 }
 
-export async function getAudiosInfo(attachments) {
-	const requested = attachments.map(({ audio }) => ({
-		id: audio.release_audio_id || `${audio.owner_id}_${audio.id}`,
-		artist: audio.artist,
-		title: audio.title,
-	}));
-
-	const response = await vkAudioRequest('audio.getById', { audios: requested.map(({ id }) => id).join(',') });
-	console.log('audio.getById', requested.length, 'requested,', response.length, 'returned');
-
+async function getByIds(ids) {
 	const byId = new Map();
+
+	if (!ids.length) {
+		return byId;
+	}
+
+	const response = await vkAudioRequest('audio.getById', { audios: ids.join(',') });
 
 	for (const audio of response) {
 		byId.set(`${audio.owner_id}_${audio.id}`, audio);
@@ -149,8 +161,37 @@ export async function getAudiosInfo(attachments) {
 		}
 	}
 
-	return requested.map(({ id, artist, title }) => {
-		const audio = byId.get(id);
+	return byId;
+}
+
+export async function getAudiosInfo(attachments) {
+	const requested = attachments.map(({ audio }) => ({
+		id: `${audio.owner_id}_${audio.id}`,
+		query: `${audio.owner_id}_${audio.id}${audio.access_key ? `_${audio.access_key}` : ''}`,
+		releaseId: audio.release_audio_id,
+		artist: audio.artist,
+		title: audio.title,
+		duration: audio.duration,
+	}));
+	const sameRecording = (release, duration) => release && (!duration || Math.abs(release.duration - duration) <= RELEASE_DURATION_TOLERANCE);
+
+	const copies = await getByIds([...new Set(requested.map(({ query }) => query))]).catch((e) => {
+		if (e instanceof VkApiError && e.code === 5) {
+			throw e;
+		}
+
+		console.warn('audio.getById by copies failed, using releases:', e.message);
+
+		return new Map();
+	});
+	const missing = requested.filter(({ id, releaseId }) => releaseId && !(copies.get(id) && copies.get(id).url));
+	const releases = await getByIds([...new Set(missing.map(({ releaseId }) => releaseId))]);
+	console.log('audio.getById', requested.length, 'requested,', missing.length, 'via release');
+
+	return requested.map(({ id, releaseId, artist, title, duration }) => {
+		const copy = copies.get(id);
+		const release = releases.get(releaseId);
+		const audio = copy && copy.url ? copy : (sameRecording(release, duration) ? release : copy);
 
 		return audio ? toTrack(audio) : { artist, title };
 	});
@@ -297,12 +338,56 @@ async function prepareTrack(track, { useCache = true } = {}) {
 	}
 }
 
-function sendAudioFile(telegramId, filepath, { artist, title, duration, thumbPath }) {
+function fileOptions(artist, title, filepath) {
 	const extension = path.extname(filepath);
-	const [formData] = telegramBot._formatSendData('audio', filepath, {
+
+	return {
 		filename: `${artist} - ${title}`.replace(/[\\/]/g, ' ') + extension,
 		contentType: extension === '.m4a' ? 'audio/mp4' : 'audio/mpeg',
+	};
+}
+
+function thumbPart(thumbPath) {
+	return {
+		value: createReadStream(thumbPath),
+		options: { filename: 'thumb.jpg', contentType: 'image/jpeg' },
+	};
+}
+
+function sendAudioGroup(telegramId, items) {
+	const formData = {};
+	const media = items.map(({ track, prepared }, i) => {
+		const item = { type: 'audio', performer: track.artist, title: track.title };
+
+		if (track.duration) {
+			item.duration = track.duration;
+		}
+
+		if (prepared.fileId) {
+			return { ...item, media: prepared.fileId };
+		}
+
+		formData[`audio${i}`] = {
+			value: createReadStream(prepared.filepath),
+			options: fileOptions(track.artist, track.title, prepared.filepath),
+		};
+
+		if (prepared.thumbPath) {
+			formData[`thumb${i}`] = thumbPart(prepared.thumbPath);
+			item.thumbnail = `attach://thumb${i}`;
+		}
+
+		return { ...item, media: `attach://audio${i}` };
 	});
+
+	return telegramBot._request('sendMediaGroup', {
+		qs: { chat_id: telegramId, media: JSON.stringify(media) },
+		formData: Object.keys(formData).length ? formData : undefined,
+	});
+}
+
+function sendAudioFile(telegramId, filepath, { artist, title, duration, thumbPath }) {
+	const [formData] = telegramBot._formatSendData('audio', filepath, fileOptions(artist, title, filepath));
 	const qs = { chat_id: telegramId, performer: artist, title };
 
 	if (duration) {
@@ -310,10 +395,7 @@ function sendAudioFile(telegramId, filepath, { artist, title, duration, thumbPat
 	}
 
 	if (thumbPath) {
-		formData.thumbnail_file = {
-			value: createReadStream(thumbPath),
-			options: { filename: 'thumb.jpg', contentType: 'image/jpeg' },
-		};
+		formData.thumbnail_file = thumbPart(thumbPath);
 		qs.thumbnail = 'attach://thumbnail_file';
 	}
 
@@ -399,33 +481,87 @@ function keepUploadStatus(telegramId) {
 	return () => clearInterval(timer);
 }
 
-export async function sendTracks(tracks, telegramId) {
-	const prepared = [];
-	const start = (i) => {
-		if (i < tracks.length && !prepared[i]) {
-			prepared[i] = prepareTrack(tracks[i]).catch(e => {
-				console.error(e);
+async function deliverChunk(tracks, prepared, telegramId) {
+	const reasons = prepared.map(p => p.reason || null);
 
-				return { reason: text.reasons.failed };
-			});
+	for (let j = 0; j < tracks.length; j++) {
+		if (reasons[j]) {
+			await tellAboutFailure(telegramId, tracks[j], reasons[j]);
 		}
-	};
-	const failed = [];
-	const stopStatus = keepUploadStatus(telegramId);
+	}
+
+	const ready = prepared.map((p, j) => ({ p, j })).filter(({ p }) => !p.reason);
+
+	if (ready.length < 2) {
+		for (const { p, j } of ready) {
+			reasons[j] = await deliverTrack(tracks[j], p, telegramId);
+		}
+
+		return reasons;
+	}
 
 	try {
-		for (let i = 0; i < PREFETCH; i++) {
-			start(i);
+		const messages = await sendAudioGroup(telegramId, ready.map(({ p, j }) => ({ track: tracks[j], prepared: p })));
+		messages.forEach((message, i) => rememberFileId(tracks[ready[i].j].key, message));
+	} catch (e) {
+		if (telegramErrorCode(e) === 403) {
+			ready.forEach(({ j }) => { reasons[j] = text.reasons.failed; });
+			await Promise.all(ready.map(({ p }) => removeFiles(p.base)));
+
+			return reasons;
 		}
 
-		for (let i = 0; i < tracks.length; i++) {
-			const ready = await prepared[i];
-			start(i + PREFETCH);
+		console.warn('Media group failed, sending one by one:', e.message);
 
-			const reason = await deliverTrack(tracks[i], ready, telegramId);
+		for (const { p, j } of ready) {
+			reasons[j] = await deliverTrack(tracks[j], p, telegramId);
+		}
 
-			if (reason) {
-				failed.push({ artist: tracks[i].artist, title: tracks[i].title, reason });
+		return reasons;
+	}
+
+	await Promise.all(ready.map(({ p }) => removeFiles(p.base)));
+
+	return reasons;
+}
+
+function prepareChunk(chunk) {
+	return Promise.all(chunk.map(track => prepareTrack(track).catch(e => {
+		console.error(e);
+
+		return { reason: text.reasons.failed };
+	})));
+}
+
+export async function sendTracks(tracks, telegramId, { onProgress } = {}) {
+	const chunks = [];
+
+	for (let i = 0; i < tracks.length; i += GROUP_SIZE) {
+		chunks.push(tracks.slice(i, i + GROUP_SIZE));
+	}
+
+	const failed = [];
+	const stopStatus = keepUploadStatus(telegramId);
+	let processed = 0;
+
+	try {
+		let next = chunks.length ? prepareChunk(chunks[0]) : null;
+
+		for (let k = 0; k < chunks.length; k++) {
+			const prepared = await next;
+			next = k + 1 < chunks.length ? prepareChunk(chunks[k + 1]) : null;
+
+			const reasons = await deliverChunk(chunks[k], prepared, telegramId);
+			reasons.forEach((reason, j) => {
+				if (reason) {
+					failed.push({ artist: chunks[k][j].artist, title: chunks[k][j].title, reason });
+				}
+			});
+
+			processed += chunks[k].length;
+
+			if (onProgress && k + 1 < chunks.length) {
+				onProgress(processed, tracks.length);
 			}
 		}
 	} finally {
