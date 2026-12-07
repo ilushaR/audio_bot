@@ -1,16 +1,56 @@
 import telegramBot from '../bots/telegram';
 import rp from 'request-promise';
 import {
+	createReadStream,
 	createWriteStream,
 	promises
 } from 'fs';
-import { finished } from 'stream';
-import { promisify } from 'util';
-import { exec, spawn } from 'child_process';
+import os from 'os';
+import path from 'path';
+import { spawn } from 'child_process';
 import { v4 as uuidv4 } from 'uuid';
 import text from '../text';
+import { notifyAdmin } from '../alert';
 
-const execPromise = promisify(exec);
+const TMP_DIR = path.join(os.tmpdir(), 'audio_bot');
+
+export async function cleanTmpDir() {
+	await promises.rm(TMP_DIR, { recursive: true, force: true });
+	await promises.mkdir(TMP_DIR, { recursive: true });
+}
+
+async function vkAudioRequest(method, params) {
+	const query = Object.entries({ ...params, access_token: process.env.AUDIO_TOKEN, v: '5.120' })
+		.filter(([, value]) => value !== undefined && value !== null)
+		.map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
+		.join('&');
+
+	const body = await rp(`https://api.vk.com/method/${method}?${query}`, {
+		method: 'POST',
+		headers: {
+			'User-Agent': `${process.env.USER_AGENT}`,
+		},
+		json: true,
+	});
+
+	if (body.error) {
+		const message = `VK ${method}: ${body.error.error_code} ${body.error.error_msg}`;
+
+		if (body.error.error_code === 5) {
+			notifyAdmin('vk_auth', `AUDIO_TOKEN не работает, нужен новый. ${message}`);
+		}
+
+		throw new Error(message);
+	}
+
+	return body.response;
+}
+
+function getThumb(album) {
+	const thumb = album && album.thumb;
+
+	return thumb ? thumb.photo_300 || thumb.photo_270 : undefined;
+}
 
 export async function getTracks(params) {
 	function convertFormat(url) {
@@ -24,20 +64,11 @@ export async function getTracks(params) {
 		return url;
 	}
 
-	const paramsQuery = Object.entries(params).map(([param, value]) => `${param}=${value}`).join('&');
-	const url = `https://api.vk.com/method/audio.get?access_token=${process.env.AUDIO_TOKEN}&${paramsQuery}&v=5.120`;
-
-	const response = (await rp(url, {
-		method: 'POST',
-		headers: {
-			'User-Agent': `${process.env.USER_AGENT}`,
-		},
-		json: true,
-	})).response;
+	const response = await vkAudioRequest('audio.get', params);
 	console.log('audio.get', response);
 
 
-	return response.items.filter(({ url }) => url).map(({ artist, title, url, album, id }) => ({ artist, title, url: convertFormat(url), album, id }));
+	return response.items.filter(({ url }) => url).map(({ artist, title, url, album, id, duration }) => ({ artist, title, url: convertFormat(url), album, id, duration, thumb: getThumb(album) }));
 }
 
 export function searchForTracks(obj, tracks) {
@@ -65,15 +96,7 @@ export async function getPlaylistInfo(link) {
 	const playlist = queryParams.get('act');
 	const accessKey = queryParams.get('access_hash');
 	const [ownerId, playlistId] = playlist.replace('audio_playlist', '').split('_');
-	const url = `https://api.vk.com/method/audio.getPlaylistById?access_token=${process.env.AUDIO_TOKEN}&owner_id=${ownerId}&playlist_id=${playlistId}&access_key=${accessKey}&v=5.120`;
-
-	const response = (await rp(url, {
-		method: 'POST',
-		headers: {
-			'User-Agent': `${process.env.USER_AGENT}`,
-		},
-		json: true,
-	})).response;
+	const response = await vkAudioRequest('audio.getPlaylistById', { owner_id: ownerId, playlist_id: playlistId, access_key: accessKey });
 
 	console.log('audio.getPlaylistById', response);
 	const name = response.title;
@@ -107,15 +130,7 @@ export async function getAudiosInfo(tracks) {
 	// 	title: audio.title,
 	// }));
 
-	const url = `https://api.vk.com/method/audio.getById?access_token=${process.env.AUDIO_TOKEN}&audios=${audios.join(',')}&v=5.120`;
-
-	const response = (await rp(url, {
-		method: 'POST',
-		headers: {
-			'User-Agent': `${process.env.USER_AGENT}`,
-		},
-		json: true,
-	})).response;
+	const response = await vkAudioRequest('audio.getById', { audios: audios.join(',') });
 
 	console.log('audio.getById', response);
 
@@ -128,6 +143,8 @@ export async function getAudiosInfo(tracks) {
 		url: a.url,
 		artist: a.artist,
 		title: a.title,
+		duration: a.duration,
+		thumb: getThumb(a.album),
 	}));
 }
 
@@ -148,19 +165,18 @@ function getMp3FromM3u8(url) {
 	}
 }
 
-function downloadHlsToMp3(url, filepath) {
+function ffmpeg(url, outputArgs) {
 	return new Promise((resolve, reject) => {
 		const ff = spawn('ffmpeg', [
+			'-nostdin',
+			'-loglevel', 'error',
 			'-reconnect', '1',
 			'-reconnect_streamed', '1',
 			'-reconnect_delay_max', '5',
 			'-headers', 'Referer: https://vk.com/\r\nUser-Agent: Mozilla/5.0\r\n',
 			'-i', url,
 			'-vn',
-			'-acodec', 'libmp3lame',
-			'-b:a', '320k',
-			'-y',
-			filepath,
+			...outputArgs,
 		]);
 
 		let stderr = '';
@@ -172,46 +188,114 @@ function downloadHlsToMp3(url, filepath) {
 	});
 }
 
-// Скачивание прямого mp3 обычным потоком.
-async function downloadDirect(url, filepath) {
-	const finishedStream = promisify(finished);
-	const file = createWriteStream(filepath);
-	const stream = rp(url).pipe(file);
-	await finishedStream(stream);
+function downloadDirect(url, filepath) {
+	return new Promise((resolve, reject) => {
+		const request = rp(url);
+		request.catch(() => {});
+
+		request
+			.on('response', (res) => {
+				if (res.statusCode !== 200) {
+					request.abort();
+					reject(new Error(`HTTP ${res.statusCode} ${url.split('?')[0]}`));
+				}
+			})
+			.on('error', reject)
+			.pipe(createWriteStream(filepath))
+			.on('finish', resolve)
+			.on('error', reject);
+	});
+}
+
+async function downloadAudio(url, base) {
+	const direct = getMp3FromM3u8(url);
+
+	if (/\.mp3$/.test(new URL(direct).pathname)) {
+		try {
+			await downloadDirect(direct, `${base}.mp3`);
+
+			return `${base}.mp3`;
+		} catch (err) {
+			console.warn('Direct download failed, fallback to ffmpeg:', err.message);
+		}
+	}
+
+	try {
+		await ffmpeg(url, ['-c:a', 'copy', '-movflags', '+faststart', '-y', `${base}.m4a`]);
+
+		return `${base}.m4a`;
+	} catch (err) {
+		console.warn('Copy to m4a failed, re-encoding to mp3:', err.message);
+	}
+
+	await ffmpeg(url, ['-acodec', 'libmp3lame', '-b:a', '320k', '-y', `${base}.mp3`]);
+
+	return `${base}.mp3`;
+}
+
+async function downloadThumb(url, filepath) {
+	try {
+		await downloadDirect(url, filepath);
+
+		return filepath;
+	} catch (err) {
+		console.warn('Thumb download failed:', err.message);
+
+		return undefined;
+	}
+}
+
+function sendAudioFile(telegramId, filepath, { artist, title, duration, thumbPath }) {
+	const extension = path.extname(filepath);
+	const [formData] = telegramBot._formatSendData('audio', filepath, {
+		filename: `${artist} - ${title}`.replace(/[\\/]/g, ' ') + extension,
+		contentType: extension === '.m4a' ? 'audio/mp4' : 'audio/mpeg',
+	});
+	const qs = { chat_id: telegramId, performer: artist, title };
+
+	if (duration) {
+		qs.duration = duration;
+	}
+
+	if (thumbPath) {
+		formData.thumbnail_file = {
+			value: createReadStream(thumbPath),
+			options: { filename: 'thumb.jpg', contentType: 'image/jpeg' },
+		};
+		qs.thumbnail = 'attach://thumbnail_file';
+	}
+
+	return telegramBot._request('sendAudio', { qs, formData });
+}
+
+function isBlockedByUser(e) {
+	return e.code === 'ETELEGRAM' && e.response && e.response.body && e.response.body.error_code === 403;
 }
 
 async function sendTrack(track, telegramId) {
-	const { url, artist, title } = track;
+	const { url, artist, title, duration, thumb } = track;
 	console.log('Track:', track);
 
-	const filepath = `audio/${uuidv4()}-${Date.now()}.mp3`;
+	const base = path.join(TMP_DIR, `${uuidv4()}-${Date.now()}`);
 
 	try {
-		const direct = getMp3FromM3u8(url);
+		const filepath = await downloadAudio(url, base);
+		const thumbPath = thumb ? await downloadThumb(thumb, `${base}.jpg`) : undefined;
 
-		if (/\.mp3$/.test(new URL(direct).pathname)) {
-			// Старый формат — пробуем прямой mp3, при 403 падаем на ffmpeg.
-			try {
-				await downloadDirect(direct, filepath);
-			} catch (err) {
-				console.warn('Direct download failed, fallback to ffmpeg:', err.message);
-				await downloadHlsToMp3(url, filepath);
-			}
-		} else {
-			// siren / зашифрованный HLS — сразу ffmpeg.
-			await downloadHlsToMp3(url, filepath);
-		}
-
-		await telegramBot.sendAudio(telegramId, filepath, {
-			performer: artist,
-			title,
-		});
+		await sendAudioFile(telegramId, filepath, { artist, title, duration, thumbPath });
 	} catch (e) {
 		console.error(e);
-		await telegramBot.sendMessage(telegramId, text.messages.sendTrackError({ artist, title }));
+
+		if (!isBlockedByUser(e)) {
+			notifyAdmin('send_track', `не отправился трек ${artist} - ${title}: ${e.message}`.slice(0, 1000));
+		}
+
+		await telegramBot
+			.sendMessage(telegramId, text.messages.sendTrackError({ artist, title }))
+			.catch(err => console.error('Error message failed:', err.message));
 	}
 
-	await promises.unlink(filepath).catch(console.error);
+	await Promise.all(['.mp3', '.m4a', '.jpg'].map(ext => promises.rm(`${base}${ext}`, { force: true })));
 }
 
 export function sendPlaylistInfo(playlist, telegramId) {

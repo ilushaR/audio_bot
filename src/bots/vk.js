@@ -6,6 +6,7 @@ import telegramBot from './telegram';
 import { getTracks, getPlaylistInfo, searchForTracks, sendTracks, sendPlaylistInfo, getAudiosInfo } from '../track';
 import response from '../response/vk';
 import text from '../text';
+import { notifyAdmin } from '../alert';
 
 
 const vkBot = new VkBot({
@@ -74,6 +75,7 @@ vkBot.event('message_new', async ctx => {
 		response.receiveTrack(ctx, user.name);
 	} catch(e) {
 		console.log(e);
+		notifyAdmin('vk_message', `ошибка при обработке сообщения: ${e.message}`.slice(0, 1000));
 		response.errorHandler(ctx, user.name);
 	}
 });
