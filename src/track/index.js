@@ -1,5 +1,4 @@
 import telegramBot from '../bots/telegram';
-import rp from 'request-promise';
 import {
 	createReadStream,
 	createWriteStream,
@@ -7,8 +6,10 @@ import {
 } from 'fs';
 import os from 'os';
 import path from 'path';
+import { randomUUID } from 'crypto';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { spawn } from 'child_process';
-import { v4 as uuidv4 } from 'uuid';
 import text from '../text';
 import { notifyAdmin } from '../alert';
 
@@ -25,13 +26,13 @@ async function vkAudioRequest(method, params) {
 		.map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
 		.join('&');
 
-	const body = await rp(`https://api.vk.com/method/${method}?${query}`, {
+	const res = await fetch(`https://api.vk.com/method/${method}?${query}`, {
 		method: 'POST',
 		headers: {
 			'User-Agent': `${process.env.USER_AGENT}`,
 		},
-		json: true,
 	});
+	const body = await res.json();
 
 	if (body.error) {
 		const message = `VK ${method}: ${body.error.error_code} ${body.error.error_msg}`;
@@ -188,23 +189,14 @@ function ffmpeg(url, outputArgs) {
 	});
 }
 
-function downloadDirect(url, filepath) {
-	return new Promise((resolve, reject) => {
-		const request = rp(url);
-		request.catch(() => {});
+async function downloadDirect(url, filepath) {
+	const res = await fetch(url);
 
-		request
-			.on('response', (res) => {
-				if (res.statusCode !== 200) {
-					request.abort();
-					reject(new Error(`HTTP ${res.statusCode} ${url.split('?')[0]}`));
-				}
-			})
-			.on('error', reject)
-			.pipe(createWriteStream(filepath))
-			.on('finish', resolve)
-			.on('error', reject);
-	});
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status} ${url.split('?')[0]}`);
+	}
+
+	await pipeline(Readable.fromWeb(res.body), createWriteStream(filepath));
 }
 
 async function downloadAudio(url, base) {
@@ -276,7 +268,7 @@ async function sendTrack(track, telegramId) {
 	const { url, artist, title, duration, thumb } = track;
 	console.log('Track:', track);
 
-	const base = path.join(TMP_DIR, `${uuidv4()}-${Date.now()}`);
+	const base = path.join(TMP_DIR, `${randomUUID()}-${Date.now()}`);
 
 	try {
 		const filepath = await downloadAudio(url, base);

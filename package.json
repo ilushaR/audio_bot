@@ -12,29 +12,33 @@
   "author": "Ilya Rogulin",
   "license": "MIT",
   "dependencies": {
-    "cors": "^2.8.5",
-    "dotenv": "^8.2.0",
-    "express": "^4.17.1",
-    "md5": "^2.2.1",
-    "mongoose": "^5.8.7",
-    "morgan": "^1.10.0",
-    "node-telegram-bot-api": "^0.40.0",
-    "node-vk-bot-api": "^3.1.1",
-    "request-promise": "^4.2.5",
-    "uuid": "^9.0.0"
+    "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
+    "express": "^4.22.3",
+    "md5": "^2.3.0",
+    "mongoose": "^9.13.2",
+    "morgan": "^1.12.1",
+    "node-telegram-bot-api": "^0.67.0",
+    "node-vk-bot-api": "^3.5.0"
   },
   "devDependencies": {
-    "@babel/cli": "^7.10.4",
-    "@babel/core": "^7.10.4",
-    "@babel/node": "^7.10.4",
-    "@babel/preset-env": "^7.10.4",
-    "@babel/register": "^7.10.4",
+    "@babel/cli": "^7.29.17",
+    "@babel/core": "^7.29.17",
+    "@babel/node": "^7.29.17",
+    "@babel/preset-env": "^7.29.17",
+    "@babel/register": "^7.29.17",
     "eslint": "^6.8.0",
     "eslint-config-standard": "^14.1.0",
     "eslint-plugin-import": "^2.20.0",
     "eslint-plugin-node": "^11.0.0",
     "eslint-plugin-promise": "^4.2.1",
     "eslint-plugin-standard": "^4.0.1",
-    "nodemon": "^2.0.2"
+    "nodemon": "^3.1.14"
+  },
+  "overrides": {
+    "request": "npm:@cypress/request@^3.0.10",
+    "axios": "^1.13.2",
+    "qs": "^6.16.2",
+    "uuid": "^11.1.1"
   }
 }
