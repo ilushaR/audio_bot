@@ -5,6 +5,7 @@ import telegramBot from './telegram';
 import { getTracks, getPlaylistInfo, searchForTracks, sendTracks, sendPlaylistInfo, getAudiosInfo, VkApiError } from '../track';
 import response from '../response/vk';
 import { notifyAdmin } from '../alert';
+import { recordUsage } from '../usage';
 
 const PENDING_TTL = 24 * 60 * 60 * 1000;
 const PROGRESS_FROM = 10;
@@ -95,20 +96,6 @@ function getRequest(message) {
 
 function contextFor(vkId) {
 	return { reply: (...args) => vkBot.sendMessage(vkId, ...args) };
-}
-
-async function recordUsage(vkId, { sent, failed }) {
-	const now = new Date();
-
-	try {
-		if (sent) {
-			await User.updateOne({ vkId, firstTrackAt: { $exists: false } }, { $set: { firstTrackAt: now } });
-		}
-
-		await User.updateOne({ vkId }, { $set: { lastTrackAt: now }, $inc: { tracksSent: sent, tracksFailed: failed.length } });
-	} catch (e) {
-		console.error('Usage record failed:', e.message);
-	}
 }
 
 async function processRequest(ctx, user, request, afterLink) {

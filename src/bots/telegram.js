@@ -16,7 +16,7 @@ const vkKeyboard = {
 	}),
 };
 
-function send(chatId, message) {
+export function send(chatId, message) {
 	return telegramBot
 		.sendMessage(chatId, message, vkKeyboard)
 		.catch(e => console.error('Telegram reply failed:', e.message));
@@ -64,16 +64,6 @@ telegramBot.onText(/^\/start(?:\s+(\S+))?$/, async (msg, match) => {
 
 	await send(telegramId, user.pending ? text.messages.tgLinkedPending : text.messages.tgLinked);
 	telegramBot.emit('vk_linked', { vkId: Number(vkId) });
-});
-
-telegramBot.onText(/^\/help/, msg => send(msg.chat.id, text.messages.tgHelp));
-
-telegramBot.on('message', (msg) => {
-	if (msg.chat.type !== 'private' || (msg.text && /^\/(start|help)/.test(msg.text))) {
-		return;
-	}
-
-	send(msg.chat.id, text.messages.tgHelp);
 });
 
 export default telegramBot;

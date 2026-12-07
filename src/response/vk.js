@@ -25,6 +25,10 @@ function singleButton(label, link) {
 const connectKeyboard = vkId => singleButton(text.buttons.connectTelegram, `${text.links.telegram}?start=${vkId}-${linkHash(vkId)}`);
 const telegramKeyboard = () => singleButton(text.buttons.openTelegram, text.links.telegram);
 const groupKeyboard = () => singleButton(text.buttons.joinGroup, text.links.vkGroup);
+const menuKeyboard = () => keyboard([
+	[button(text.buttons.help, 'secondary', { command: 'help' })],
+	[linkButton(text.buttons.openTelegram, text.links.telegram)],
+]);
 
 function reply(ctx, message, markup) {
 	return ctx.reply(message, null, markup).catch(e => console.error('VK reply failed:', e.message));
@@ -38,9 +42,9 @@ const response = {
 	welcome: (ctx, vkId, name) => reply(ctx, text.messages.welcome(name), connectKeyboard(vkId)),
 	welcomeBack: (ctx, name) => reply(ctx, text.messages.welcomeBack(name), telegramKeyboard()),
 	linked: ctx => reply(ctx, text.messages.linked, telegramKeyboard()),
-	help: ctx => reply(ctx, text.messages.help),
-	accepted: (ctx, count, afterLink) => reply(ctx, intro(afterLink) + text.messages.accepted(count)),
-	playlistAccepted: (ctx, title, count, total, afterLink) => reply(ctx, intro(afterLink) + text.messages.playlistAccepted(title, count, total)),
+	help: ctx => reply(ctx, text.messages.help, menuKeyboard()),
+	accepted: (ctx, count, afterLink) => reply(ctx, intro(afterLink) + text.messages.accepted(count), menuKeyboard()),
+	playlistAccepted: (ctx, title, count, total, afterLink) => reply(ctx, intro(afterLink) + text.messages.playlistAccepted(title, count, total), menuKeyboard()),
 	progress: (peerId, messageId, title, sent, total) => {
 		if (!messageId) {
 			return Promise.resolve();

@@ -69,6 +69,7 @@ function getThumb(album) {
 function toTrack(audio) {
 	return {
 		key: `${audio.owner_id}_${audio.id}`,
+		ref: `${audio.owner_id}_${audio.id}${audio.access_key ? `_${audio.access_key}` : ''}`,
 		url: audio.url || undefined,
 		artist: audio.artist,
 		title: audio.title,
@@ -208,7 +209,7 @@ function getMp3FromM3u8(url) {
 	}
 }
 
-function ffmpeg(url, outputArgs) {
+function ffmpeg(url, coverPath, outputArgs) {
 	return new Promise((resolve, reject) => {
 		const ff = spawn('ffmpeg', [
 			'-nostdin',
@@ -218,7 +219,7 @@ function ffmpeg(url, outputArgs) {
 			'-reconnect_delay_max', '5',
 			'-headers', 'Referer: https://vk.com/\r\nUser-Agent: Mozilla/5.0\r\n',
 			'-i', url,
-			'-vn',
+			...(coverPath ? ['-i', coverPath, '-map', '0:a:0', '-map', '1:v:0', '-disposition:v:0', 'attached_pic'] : ['-map', '0:a:0']),
 			...outputArgs,
 		]);
 
@@ -241,7 +242,12 @@ async function downloadDirect(url, filepath) {
 	await pipeline(Readable.fromWeb(res.body), createWriteStream(filepath));
 }
 
-async function downloadAudio(url, base) {
+function tagArgs({ artist, title }) {
+	return ['-metadata', `title=${title || ''}`, '-metadata', `artist=${artist || ''}`];
+}
+
+async function downloadAudio(track, base, coverPath) {
+	const { url } = track;
 	const direct = getMp3FromM3u8(url);
 
 	if (/\.mp3$/.test(new URL(direct).pathname)) {
@@ -254,17 +260,29 @@ async function downloadAudio(url, base) {
 		}
 	}
 
-	try {
-		await ffmpeg(url, ['-c:a', 'copy', '-movflags', '+faststart', '-y', `${base}.m4a`]);
+	const attempts = [
+		...(coverPath ? [{ cover: coverPath, ext: '.m4a', args: ['-c', 'copy', '-movflags', '+faststart'] }] : []),
+		{ ext: '.m4a', args: ['-c:a', 'copy', '-movflags', '+faststart'] },
+		{ cover: coverPath, ext: '.mp3', args: ['-c:a', 'libmp3lame', '-b:a', '320k', ...(coverPath ? ['-c:v', 'copy', '-id3v2_version', '3'] : [])] },
+	];
 
-		return `${base}.m4a`;
-	} catch (err) {
-		console.warn('Copy to m4a failed, re-encoding to mp3:', err.message);
+	for (let i = 0; i < attempts.length; i++) {
+		const { cover, ext, args } = attempts[i];
+
+		try {
+			await ffmpeg(url, cover, [...args, ...tagArgs(track), '-y', `${base}${ext}`]);
+
+			return `${base}${ext}`;
+		} catch (err) {
+			if (i === attempts.length - 1) {
+				throw err;
+			}
+
+			console.warn(`ffmpeg attempt ${i + 1} failed:`, err.message.slice(0, 300));
+		}
 	}
 
-	await ffmpeg(url, ['-acodec', 'libmp3lame', '-b:a', '320k', '-y', `${base}.mp3`]);
-
-	return `${base}.mp3`;
+	return undefined;
 }
 
 async function downloadThumb(url, filepath) {
@@ -317,7 +335,8 @@ async function prepareTrack(track, { useCache = true } = {}) {
 	const base = path.join(TMP_DIR, `${randomUUID()}-${Date.now()}`);
 
 	try {
-		const filepath = await downloadAudio(track.url, base);
+		const thumbPath = track.thumb ? await downloadThumb(track.thumb, `${base}.jpg`) : undefined;
+		const filepath = await downloadAudio(track, base, thumbPath);
 		const { size } = await promises.stat(filepath);
 
 		if (size > TELEGRAM_MAX_SIZE) {
@@ -325,8 +344,6 @@ async function prepareTrack(track, { useCache = true } = {}) {
 
 			return { reason: text.reasons.tooLarge };
 		}
-
-		const thumbPath = track.thumb ? await downloadThumb(track.thumb, `${base}.jpg`) : undefined;
 
 		return { base, filepath, thumbPath };
 	} catch (e) {
@@ -415,10 +432,45 @@ function rememberFileId(key, message) {
 		.catch(e => console.error('Track cache write failed:', e.message));
 }
 
+export const RETRY_PREFIX = 'r:';
+
+function retryMarkup(track, reason) {
+	const data = track.ref ? `${RETRY_PREFIX}${track.ref}` : '';
+
+	if (reason !== text.reasons.failed || !data || Buffer.byteLength(data) > 64) {
+		return {};
+	}
+
+	return { reply_markup: JSON.stringify({ inline_keyboard: [[{ text: text.buttons.retry, callback_data: data }]] }) };
+}
+
 function tellAboutFailure(telegramId, track, reason) {
 	return telegramBot
-		.sendMessage(telegramId, text.messages.trackFailed(track, reason))
+		.sendMessage(telegramId, text.messages.trackFailed(track, reason), retryMarkup(track, reason))
 		.catch(err => console.error('Error message failed:', err.message));
+}
+
+export function parseVkLinks(message) {
+	const links = (message.match(/(?:https?:\/\/)?(?:m\.)?vk\.(?:com|ru)\/\S+/gi) || [])
+		.map(link => (/^https?:\/\//i.test(link) ? link : `https://${link}`));
+	const playlistLink = links.find(link => /audio_playlist|\/music\/(?:playlist|album)\//i.test(link));
+
+	if (playlistLink) {
+		return { playlistLink };
+	}
+
+	const audios = links
+		.map(link => link.match(/\/audio(-?\d+)_(\d+)(?:_([0-9a-z]+))?/i))
+		.filter(Boolean)
+		.map(([, ownerId, id, accessKey]) => ({ audio: { owner_id: Number(ownerId), id: Number(id), access_key: accessKey } }));
+
+	return audios.length ? { audios } : null;
+}
+
+export function audioFromRef(ref) {
+	const [ownerId, id, accessKey] = ref.split('_');
+
+	return { audio: { owner_id: Number(ownerId), id: Number(id), access_key: accessKey } };
 }
 
 async function deliverTrack(track, prepared, telegramId) {

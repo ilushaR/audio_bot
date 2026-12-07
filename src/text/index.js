@@ -22,6 +22,8 @@ const text = {
 		openTelegram: 'Открыть Telegram',
 		openVk: 'Открыть бота в ВК',
 		joinGroup: 'Вступить в группу',
+		retry: 'Повторить',
+		help: 'Как пользоваться',
 	},
 	messages: {
 		welcome: name => `Привет, ${name}! Я пересылаю музыку из ВК в Telegram.\n\nСначала подключи Telegram: нажми кнопку ниже, а в Telegram — «Запустить».`,
@@ -29,7 +31,7 @@ const text = {
 		linkTelegram: 'Чтобы получать треки, подключи Telegram: нажми кнопку ниже, а в Telegram — «Запустить».',
 		linkTelegramPending: 'Чтобы получить музыку, подключи Telegram: нажми кнопку ниже, а в Telegram — «Запустить». Как только подключишь, сразу пришлю туда то, что ты отправил.',
 		notMember: 'Чтобы пользоваться ботом, вступи в группу и пришли трек ещё раз.',
-		help: 'Пришли мне аудиозапись, перешли сообщение с треками или ссылку на плейлист — отправлю всё в Telegram.',
+		help: 'Пришли мне аудиозапись, перешли сообщение с треками или ссылку на плейлист — отправлю всё в Telegram.\n\nСсылки на треки и плейлисты из ВК можно присылать и прямо боту в Telegram.',
 		linked: 'Telegram подключён ✅ Присылай треки — они будут приходить в Telegram.',
 		linkedPrefix: 'Telegram подключён ✅\n',
 		accepted: n => `Принял ${tracks(n)}, отправляю в Telegram ⏳`,
@@ -46,7 +48,15 @@ const text = {
 		tgLinked: 'Telegram подключён ✅\n\nТеперь присылай треки боту в ВК — они будут приходить сюда.',
 		tgLinkedPending: 'Telegram подключён ✅\n\nСейчас пришлю то, что ты отправил в ВК. Дальше присылай треки боту в ВК — они будут приходить сюда.',
 		tgBadLink: 'Ссылка для подключения не подошла. Открой бота в ВК и нажми «Подключить Telegram» ещё раз.',
-		tgHelp: 'Треки сюда присылает бот из ВК: открой его и отправь аудиозапись, сообщение с треками или ссылку на плейлист.',
+		tgHelp: 'Пришли сюда ссылку на трек или плейлист из ВК — или отправь аудиозапись боту в ВК, и она придёт сюда.\n\n/stop — отключить этот Telegram.',
+		tgNotLinked: 'Сначала подключи Telegram: открой бота в ВК, пришли ему трек и нажми «Подключить Telegram».',
+		tgStopped: 'Отключил ✅ Треки больше не будут приходить сюда. Чтобы подключить снова, нажми «Подключить Telegram» в боте ВК.',
+		tgNothingToStop: 'Этот Telegram и так не подключён.',
+		retrying: 'Пробую ещё раз…',
+		tgAccepted: n => `Принял ${tracks(n)}, загружаю ⏳`,
+		tgPlaylistAccepted: (title, n, total) => `Плейлист «${title}»: ${total > n ? `первые ${tracks(n)} из ${total}` : tracks(n)}, загружаю ⏳`,
+		tgDone: (sent, total) => (sent === total ? `Готово: ${tracks(sent)} 🎧` : `Отправил ${sent} из ${total}.`),
+		retried: track => `✅ ${trackName(track)} отправлен.`,
 		trackFailed: (track, reason) => `Не получилось отправить ${trackName(track)}: ${reason}.`,
 	},
 	reasons: {
@@ -55,11 +65,12 @@ const text = {
 		failed: 'ошибка при загрузке',
 	},
 	profile: {
-		description: 'Пересылаю музыку из ВКонтакте в Telegram 🎧\n\n1. Вступи в группу бота в ВК: vk.com/vk_audio_bot\n2. Пришли туда трек, сообщение с треками или ссылку на плейлист — бот даст кнопку для подключения\n3. Нажми «Запустить» здесь — и музыка придёт в этот чат',
+		description: 'Пересылаю музыку из ВКонтакте в Telegram 🎧\n\n1. Вступи в группу бота в ВК: vk.com/vk_audio_bot\n2. Пришли туда трек, сообщение с треками или ссылку на плейлист — бот даст кнопку для подключения\n3. Нажми «Запустить» здесь — и музыка придёт в этот чат\n\nЕщё можно прислать сюда ссылку на трек или плейлист из ВК',
 		shortDescription: 'Пересылаю музыку из ВКонтакте в Telegram 🎧',
 		commands: [
 			{ command: 'start', description: 'Начать' },
 			{ command: 'help', description: 'Как пользоваться' },
+			{ command: 'stop', description: 'Отключить этот Telegram' },
 		],
 	},
 	links: {
@@ -69,5 +80,21 @@ const text = {
 		vkMessage: 'https://vk.com/im?sel=-184374271',
 	},
 };
+
+export function statsText({ users, linked, tracksSent, tracksFailed, cached, periods }) {
+	const lines = [
+		`Пользователей: ${users}, с Telegram: ${linked}`,
+		`Треков отправлено: ${tracksSent}, не прошло: ${tracksFailed}`,
+		`В кэше Telegram: ${cached}`,
+	];
+
+	for (const { days, joined, newlyLinked, firstTrack, active } of periods) {
+		lines.push('', `За ${days} дн.:`, `вступили ${joined} → подключили Telegram ${newlyLinked} → получили первый трек ${firstTrack}`, `активных (присылали треки): ${active}`);
+	}
+
+	lines.push('', 'Даты и счётчики пишутся с 07.12.2026.');
+
+	return lines.join('\n');
+}
 
 export default text;

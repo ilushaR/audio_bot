@@ -5,6 +5,7 @@ import https from 'https';
 import express from 'express';
 import { json } from 'body-parser';
 import mainRouter from './routes';
+import './bots/telegramHandlers';
 import { cleanTmpDir } from './track';
 import cors from 'cors';
 import morgan from 'morgan';
