@@ -8,10 +8,10 @@ import mainRouter from './routes';
 import cors from 'cors';
 import morgan from 'morgan';
 
-const privateKey = fs.readFileSync('private.key', 'utf8');
-const certificate = fs.readFileSync('certificate.crt', 'utf8');
+// const privateKey = fs.readFileSync('private.key', 'utf8');
+// const certificate = fs.readFileSync('certificate.crt', 'utf8');
 
-const credentials = { key: privateKey, cert: certificate };
+const credentials = {} || { key: privateKey, cert: certificate };
 
 const app = express();
 
@@ -24,5 +24,5 @@ app.use('/', mainRouter);
 const httpServer = http.createServer(app);
 const httpsServer = https.createServer(credentials, app);
 
-httpServer.listen(process.env.PORT || 8080);
-httpsServer.listen(process.env.PORT_SECURE || 8443)
+httpServer.listen(process.env.PORT || 8080, () => console.log('process.env.PORT || 8080'));
+httpsServer.listen(process.env.PORT_SECURE || 8443, () => console.log('process.env.PORT || 8443'))

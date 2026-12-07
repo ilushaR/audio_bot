@@ -27,28 +27,28 @@ vkBot.event('message_new', async ctx => {
 	try {
 		if (!telegramId) {
 			const hash = md5(vkId + process.env.SALT).substr(0, 10);
-			
+
 			return response.telegramAuth(ctx, vkId, hash);
 		}
 
 		// if (ctx.message.text === text.buttons.downloadAll) {
 		// 	const tracks = await getTracks({ owner_id: vkId });
-		
+
 		// 	sendTracks(tracks, telegramId);
-	
+
 		// 	return response.receiveTrack(ctx, user.name);
 		// }
 
 		// if (ctx.message.text === text.buttons.select) {
 		// 	const tracks = await getTracks({ owner_id: vkId });
-			
+
 		// 	return response.selectTracks(ctx, { name: user.name, telegramId, tracks });
 		// }
 
 		const tracks = ctx.message.attachments.filter(
 			(attachment) => attachment.type === 'audio'
 		);
-    
+
 		searchForTracks(ctx.message, tracks);
 
 		if (!ctx.message.attachments[0] && tracks.length === 0) {
@@ -61,16 +61,16 @@ vkBot.event('message_new', async ctx => {
 			await sendPlaylistInfo({ title, photoUrl }, telegramId);
 
 			const tracks = await getTracks({ owner_id: ownerId, playlist_id: playlistId, access_key: accessKey });
-		
+
 			await sendTracks(tracks, telegramId);
 
 			return response.receiveTrack(ctx, user.name);
 		}
 
 		const audios = await getAudiosInfo(tracks);
-	
+
 		await sendTracks(audios, telegramId);
-	
+
 		response.receiveTrack(ctx, user.name);
 	} catch(e) {
 		console.log(e);
@@ -84,7 +84,7 @@ vkBot.event('message_event', async ctx => {
 	const vkId = ctx.message.user_id;
 
 	const tracks = await getTracks({ owner_id: vkId });
-	
+
 	sendTracks(tracks, telegramId);
 
 	response.receiveTrack(ctx, name);

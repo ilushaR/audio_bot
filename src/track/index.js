@@ -6,9 +6,11 @@ import {
 } from 'fs';
 import { finished } from 'stream';
 import { promisify } from 'util';
+import { exec, spawn } from 'child_process';
 import { v4 as uuidv4 } from 'uuid';
 import text from '../text';
 
+const execPromise = promisify(exec);
 
 export async function getTracks(params) {
 	function convertFormat(url) {
@@ -21,7 +23,7 @@ export async function getTracks(params) {
 
 		return url;
 	}
-	
+
 	const paramsQuery = Object.entries(params).map(([param, value]) => `${param}=${value}`).join('&');
 	const url = `https://api.vk.com/method/audio.get?access_token=${process.env.AUDIO_TOKEN}&${paramsQuery}&v=5.120`;
 
@@ -91,6 +93,20 @@ export async function getPlaylistInfo(link) {
 export async function getAudiosInfo(tracks) {
 	const audios = tracks.map(({ audio }) => audio.release_audio_id || `${audio.owner_id}_${audio.id}`);
 
+	console.log('tracks', tracks);
+	console.log('audios', audios);
+	// console.log('tracks.map', tracks.map(({ audio }) => ({
+	// 	url: audio.url,
+	// 	artist: audio.artist,
+	// 	title: audio.title,
+	// })))
+	//
+	// return tracks.map(({ audio }) => ({
+	// 	url: audio.url,
+	// 	artist: audio.artist,
+	// 	title: audio.title,
+	// }));
+
 	const url = `https://api.vk.com/method/audio.getById?access_token=${process.env.AUDIO_TOKEN}&audios=${audios.join(',')}&v=5.120`;
 
 	const response = (await rp(url, {
@@ -121,6 +137,49 @@ export async function sendTracks(tracks, telegramId) {
 	}
 }
 
+function getMp3FromM3u8(url) {
+	if (!url.includes('index.m3u8?')) {
+		return url;
+	}
+	if (url.includes('/audios/')) {
+		return url.replace(/^(.+?)\/[^/]+?\/audios\/([^/]+)\/.+$/, '$1/audios/$2.mp3');
+	} else {
+		return url.replace(/^(.+?)\/(p[0-9]+)\/[^/]+?\/([^/]+)\/.+$/, '$1/$2/$3.mp3');
+	}
+}
+
+function downloadHlsToMp3(url, filepath) {
+	return new Promise((resolve, reject) => {
+		const ff = spawn('ffmpeg', [
+			'-reconnect', '1',
+			'-reconnect_streamed', '1',
+			'-reconnect_delay_max', '5',
+			'-headers', 'Referer: https://vk.com/\r\nUser-Agent: Mozilla/5.0\r\n',
+			'-i', url,
+			'-vn',
+			'-acodec', 'libmp3lame',
+			'-b:a', '320k',
+			'-y',
+			filepath,
+		]);
+
+		let stderr = '';
+		ff.stderr.on('data', (d) => { stderr += d.toString(); });
+		ff.on('error', reject);
+		ff.on('close', (code) => {
+			code === 0 ? resolve() : reject(new Error(`ffmpeg exited with ${code}\n${stderr}`));
+		});
+	});
+}
+
+// Скачивание прямого mp3 обычным потоком.
+async function downloadDirect(url, filepath) {
+	const finishedStream = promisify(finished);
+	const file = createWriteStream(filepath);
+	const stream = rp(url).pipe(file);
+	await finishedStream(stream);
+}
+
 async function sendTrack(track, telegramId) {
 	const { url, artist, title } = track;
 	console.log('Track:', track);
@@ -128,10 +187,20 @@ async function sendTrack(track, telegramId) {
 	const filepath = `audio/${uuidv4()}-${Date.now()}.mp3`;
 
 	try {
-		const finishedStream = promisify(finished);
-		const file = createWriteStream(filepath);
-		const stream = rp(url).pipe(file);
-		await finishedStream(stream);
+		const direct = getMp3FromM3u8(url);
+
+		if (/\.mp3$/.test(new URL(direct).pathname)) {
+			// Старый формат — пробуем прямой mp3, при 403 падаем на ffmpeg.
+			try {
+				await downloadDirect(direct, filepath);
+			} catch (err) {
+				console.warn('Direct download failed, fallback to ffmpeg:', err.message);
+				await downloadHlsToMp3(url, filepath);
+			}
+		} else {
+			// siren / зашифрованный HLS — сразу ffmpeg.
+			await downloadHlsToMp3(url, filepath);
+		}
 
 		await telegramBot.sendAudio(telegramId, filepath, {
 			performer: artist,
@@ -139,7 +208,6 @@ async function sendTrack(track, telegramId) {
 		});
 	} catch (e) {
 		console.error(e);
-
 		await telegramBot.sendMessage(telegramId, text.messages.sendTrackError({ artist, title }));
 	}
 

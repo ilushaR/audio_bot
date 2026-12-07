@@ -5,6 +5,7 @@ import text from '../text';
 
 const telegramBot = new TelegramBot(process.env.TELEGRAM_TOKEN, {
 	polling: true,
+	request: process.env.PROXY_URL ? { proxy: process.env.PROXY_URL } : undefined,
 });
 
 telegramBot.onText(/\/start/, async (msg) => {
